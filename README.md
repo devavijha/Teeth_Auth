@@ -1,4 +1,4 @@
-# 🦷 Teeth-Based Biometric Authentication System
+# Teeth-Based Biometric Authentication System
 
 A complete end-to-end biometric authentication system using dental patterns for identity verification. This system uses deep learning (ResNet-18 + ArcFace) to extract unique features from teeth images and performs both 1:1 verification and 1:N identification.
 
@@ -11,7 +11,7 @@ A complete end-to-end biometric authentication system using dental patterns for 
 - **Enrolled Subjects**: 130 individuals
 - **Preprocessing**: Grayscale → CLAHE → Resize 175×175
 
-## 🏗️ Architecture
+##  Architecture
 
 ```
 teeth_auth_project/
@@ -34,7 +34,7 @@ teeth_auth_project/
     └── Validation/
 ```
 
-## 🚀 Quick Start
+##  Quick Start
 
 ### Prerequisites
 
@@ -281,4 +281,3 @@ If you use this code in your research, please cite:
 
 ---
 
-⭐ Star this repo if you find it useful!
