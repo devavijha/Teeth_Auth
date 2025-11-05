@@ -1,0 +1,431 @@
+
+"""
+Teeth Verification Starter (PyTorch)
+
+What you get:
+- Person-disjoint verification training using ArcFace-style Large-Margin Cosine Loss
+- Preprocessing: Grayscale + CLAHE + 175x175
+- Validation metrics: ROC, EER; automatic threshold suggestion (at EER)
+- Simple enrollment + verification utilities
+
+Expected dataset layout:
+root/
+  Training/
+  Validation/
+  Testing/
+with filenames like: a_<ID>_*.jpg or a_<ID>.jpg
+
+Usage (examples):
+python teeth_verification_starter.py --root /path/to/Teeth_Dataset --train
+python teeth_verification_starter.py --root /path/to/Teeth_Dataset --eval --split Validation
+python teeth_verification_starter.py --root /path/to/Teeth_Dataset --enroll --split Training --out templates.json
+python teeth_verification_starter.py --verify --templates templates.json --img /path/to/image.jpg
+
+You need: torch, torchvision, opencv-python, scikit-learn, numpy, pillow
+"""
+
+
+import os
+import re
+import math
+import json
+import argparse
+from pathlib import Path
+from typing import Tuple, List, Dict
+
+import cv2
+import numpy as np
+from PIL import Image
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.data import Dataset, DataLoader
+from torchvision import transforms, models
+
+from sklearn.metrics import roc_curve, auc
+
+
+# ----------------------------
+# Utils
+# ----------------------------
+def parse_subject_from_filename(fname: str) -> str:
+    # expects names like "a_123_..." or "a_123.jpg"
+    m = re.match(r'a_(\d+)', Path(fname).stem)
+    return m.group(1) if m else Path(fname).stem
+
+def list_images(folder: Path) -> List[Path]:
+    exts = ('.jpg','.jpeg','.png','.bmp')
+    return [p for p in folder.rglob('*') if p.suffix.lower() in exts]
+
+def ensure_person_disjoint(train_ids, val_ids, test_ids):
+    # Warn if overlaps
+    overlap_tv = set(train_ids) & set(val_ids)
+    overlap_tt = set(train_ids) & set(test_ids)
+    overlap_vt = set(val_ids) & set(test_ids)
+    if overlap_tv or overlap_tt or overlap_vt:
+        print("[WARN] Subject ID overlap detected across splits:")
+        if overlap_tv: print("  Train ∩ Val:", sorted(list(overlap_tv))[:10], "…")
+        if overlap_tt: print("  Train ∩ Test:", sorted(list(overlap_tt))[:10], "…")
+        if overlap_vt: print("  Val ∩ Test:", sorted(list(overlap_vt))[:10], "…")
+    else:
+        print("[OK] Splits appear person-disjoint.")
+
+
+# ----------------------------
+# Transforms: Grayscale + CLAHE + Resize 175x175
+# ----------------------------
+class ToGrayCLAHE(object):
+    def __init__(self, clip=2.0, tile=8):
+        self.clip = clip
+        self.tile = tile
+
+    def __call__(self, img: Image.Image) -> Image.Image:
+        # PIL -> np grayscale
+        x = np.array(img)
+        if x.ndim == 3:
+            x = cv2.cvtColor(x, cv2.COLOR_RGB2GRAY)
+        clahe = cv2.createCLAHE(clipLimit=self.clip, tileGridSize=(self.tile, self.tile))
+        x = clahe.apply(x)
+        return Image.fromarray(x)
+
+def get_transform(img_size=175, train=True):
+    ops = [
+        ToGrayCLAHE(clip=2.0, tile=8),
+        transforms.Resize((img_size, img_size), interpolation=transforms.InterpolationMode.BILINEAR),
+    ]
+    if train:
+        ops += [
+            transforms.RandomRotation(degrees=5),
+            transforms.RandomApply([transforms.GaussianBlur(3)], p=0.2),
+            transforms.RandomAdjustSharpness(sharpness_factor=1.5, p=0.2),
+        ]
+    ops += [transforms.ToTensor(), transforms.Normalize(mean=[0.5], std=[0.5])]
+    return transforms.Compose(ops)
+
+
+# ----------------------------
+# Dataset
+# ----------------------------
+class TeethIDDataset(Dataset):
+    def __init__(self, root: Path, split: str, transform=None):
+        self.root = Path(root)
+        self.split = split
+        self.transform = transform
+        self.imgs = []
+        self.labels = []
+        base = self.root / split
+        for p in list_images(base):
+            sid = parse_subject_from_filename(p.name)
+            self.imgs.append(p)
+            self.labels.append(sid)
+
+        # map labels to 0..C-1
+        self.label_to_idx = {l:i for i,l in enumerate(sorted(set(self.labels)))}
+        self.idx_to_label = {i:l for l,i in self.label_to_idx.items()}
+        self.y = [self.label_to_idx[l] for l in self.labels]
+
+    def __len__(self):
+        return len(self.imgs)
+
+    def __getitem__(self, idx):
+        p = self.imgs[idx]
+        y = self.y[idx]
+        img = Image.open(p).convert('RGB')
+        if self.transform:
+            img = self.transform(img)
+        return img, y, str(p)
+
+
+# ----------------------------
+# ArcMargin (CosFace/ArcFace-like) Head
+# ----------------------------
+class ArcMarginProduct(nn.Module):
+    def __init__(self, in_features, out_features, s=30.0, m=0.35, easy_margin=False):
+        super().__init__()
+        self.in_features = in_features
+        self.out_features = out_features
+        self.s = s
+        self.m = m
+        self.weight = nn.Parameter(torch.FloatTensor(out_features, in_features))
+        nn.init.xavier_uniform_(self.weight)
+
+        self.easy_margin = easy_margin
+        self.cos_m = math.cos(m)
+        self.sin_m = math.sin(m)
+        self.th = math.cos(math.pi - m)
+        self.mm = math.sin(math.pi - m) * m
+
+    def forward(self, input, label):
+        # normalize features and weights
+        cosine = F.linear(F.normalize(input), F.normalize(self.weight))
+        sine = torch.sqrt(1.0 - torch.clamp(cosine**2, 0, 1))
+        phi = cosine * self.cos_m - sine * self.sin_m  # cos(theta + m)
+
+        if self.easy_margin:
+            phi = torch.where(cosine > 0, phi, cosine)
+        else:
+            phi = torch.where(cosine > self.th, phi, cosine - self.mm)
+
+        one_hot = torch.zeros_like(cosine)
+        one_hot.scatter_(1, label.view(-1,1), 1.0)
+        output = (one_hot * phi) + ((1.0 - one_hot) * cosine)
+        output *= self.s
+        return output
+
+
+# ----------------------------
+# Model: ResNet-18 backbone -> 512-D embedding
+# ----------------------------
+class TeethNet(nn.Module):
+    def __init__(self, embedding_dim=512, pretrained=True):
+        super().__init__()
+        self.backbone = models.resnet18(pretrained=pretrained)
+        # adjust first conv for single-channel input by averaging weights
+        w = self.backbone.conv1.weight.data
+        self.backbone.conv1 = nn.Conv2d(1, 64, kernel_size=7, stride=2, padding=3, bias=False)
+        with torch.no_grad():
+            self.backbone.conv1.weight.copy_(w.mean(dim=1, keepdim=True))
+
+        in_feat = self.backbone.fc.in_features
+        self.backbone.fc = nn.Identity()
+        self.embed = nn.Linear(in_feat, embedding_dim)
+
+    def forward(self, x):
+        # x: [B,1,H,W]
+        feats = self.backbone(x)
+        z = F.normalize(self.embed(feats), dim=1)
+        return z
+
+
+# ----------------------------
+# Training / Evaluation Helpers
+# ----------------------------
+def compute_embeddings(model, loader, device):
+    model.eval()
+    feats, labels, paths = [], [], []
+    with torch.no_grad():
+        for x, y, p in loader:
+            x = x.to(device)
+            if x.shape[1] == 3:  # if someone changes transform
+                x = x[:,0:1,:,:]
+            else:
+                # already one channel from ToTensor after CLAHE grayscale
+                pass
+            z = model(x)
+            feats.append(z.cpu())
+            labels.append(y)
+            paths += list(p)
+    feats = torch.cat(feats, 0).numpy()
+    labels = torch.cat(labels, 0).numpy()
+    return feats, labels, paths
+
+def build_pairs_and_scores(embeddings, labels, metric='cos'):
+    # returns scores (higher=more similar) and binary labels (1=genuine,0=impostor)
+    X = embeddings
+    y = labels
+    scores = []
+    t = []
+    n = len(y)
+    for i in range(n):
+        for j in range(i+1, n):
+            if metric == 'cos':
+                s = np.dot(X[i], X[j]) / (np.linalg.norm(X[i])*np.linalg.norm(X[j]) + 1e-9)
+            else:
+                s = -np.linalg.norm(X[i]-X[j])
+            scores.append(s)
+            t.append(1 if y[i]==y[j] else 0)
+    return np.array(scores), np.array(t)
+
+def eer_from_scores(scores, target):
+    fpr, tpr, thr = roc_curve(target, scores)
+    fnr = 1 - tpr
+    # EER where FPR and FNR intersect
+    idx = np.nanargmin(np.abs(fnr - fpr))
+    eer = (fnr[idx] + fpr[idx]) / 2
+    roc_auc = auc(fpr, tpr)
+    return float(eer), float(roc_auc), float(thr[idx]), fpr, tpr, thr
+
+
+# ----------------------------
+# Main Routines
+# ----------------------------
+def train(root, epochs=20, batch_size=64, lr=3e-4, embedding_dim=512, img_size=175, device='cuda' if torch.cuda.is_available() else 'cpu'):
+    root = Path(root)
+    train_ds = TeethIDDataset(root, 'Training', transform=get_transform(img_size, train=True))
+    val_ds   = TeethIDDataset(root, 'Validation', transform=get_transform(img_size, train=False))
+
+    ensure_person_disjoint(
+        set([parse_subject_from_filename(p.name) for p in list_images(root/'Training')]),
+        set([parse_subject_from_filename(p.name) for p in list_images(root/'Validation')]),
+        set([parse_subject_from_filename(p.name) for p in list_images(root/'Testing')]) if (root/'Testing').exists() else set()
+    )
+
+    train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True, num_workers=2, pin_memory=True)
+    val_loader   = DataLoader(val_ds, batch_size=batch_size, shuffle=False, num_workers=2, pin_memory=True)
+
+    num_classes = len(train_ds.label_to_idx)
+    print(f"[INFO] Train images: {len(train_ds)}, classes: {num_classes}. Val images: {len(val_ds)}")
+
+    model = TeethNet(embedding_dim=embedding_dim, pretrained=True).to(device)
+    head  = ArcMarginProduct(embedding_dim, num_classes, s=30.0, m=0.35).to(device)
+
+    optimizer = torch.optim.Adam(list(model.parameters())+list(head.parameters()), lr=lr, weight_decay=5e-4)
+    best_eer = 1.0
+    os.makedirs('checkpoints', exist_ok=True)
+
+    for epoch in range(1, epochs+1):
+        model.train()
+        total_loss = 0.0
+        for x, y, _ in train_loader:
+            x = x.to(device)
+            if x.shape[1]==3: x = x[:,0:1,:,:]
+            y = y.to(device)
+            z = model(x)
+            logits = head(z, y)
+            loss = F.cross_entropy(logits, y)
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.step()
+            total_loss += float(loss.item()) * x.size(0)
+
+        avg_loss = total_loss / len(train_ds)
+
+        # Validation EER
+        with torch.no_grad():
+            feats, labels, _ = compute_embeddings(model, val_loader, device)
+            scores, t = build_pairs_and_scores(feats, labels, metric='cos')
+            eer, roc_auc, thr, fpr, tpr, thr_list = eer_from_scores(scores, t)
+
+        print(f"[Epoch {epoch:02d}] loss={avg_loss:.4f}  val_EER={eer*100:.2f}%  AUC={roc_auc:.4f}  thr@EER={thr:.4f}")
+
+        if eer < best_eer:
+            best_eer = eer
+            torch.save({'model': model.state_dict(), 'head': head.state_dict(), 'thr_eer': thr, 'embedding_dim': embedding_dim},
+                       f'checkpoints/teeth_best.pth')
+            print(f"  -> Saved best (EER={best_eer*100:.2f}%)")
+
+    print("[DONE] Training complete. Best checkpoint at checkpoints/teeth_best.pth")
+
+def eval_split(root, split='Testing', batch_size=128, img_size=175, device='cuda' if torch.cuda.is_available() else 'cpu', ckpt='checkpoints/teeth_best.pth'):
+    root = Path(root)
+    ds = TeethIDDataset(root, split, transform=get_transform(img_size, train=False))
+    loader = DataLoader(ds, batch_size=batch_size, shuffle=False, num_workers=2, pin_memory=True)
+    state = torch.load(ckpt, map_location=device)
+    model = TeethNet(embedding_dim=state['embedding_dim'], pretrained=False).to(device)
+    model.load_state_dict(state['model'])
+    model.eval()
+    feats, labels, paths = compute_embeddings(model, loader, device)
+    scores, t = build_pairs_and_scores(feats, labels, metric='cos')
+    eer, roc_auc, thr, fpr, tpr, thr_list = eer_from_scores(scores, t)
+    print(f"[EVAL {split}] EER={eer*100:.2f}%  AUC={roc_auc:.4f}  thr@EER={thr:.4f}")
+    return eer, roc_auc, thr
+
+def enroll_templates(root, split='Training', img_size=175, device='cuda' if torch.cuda.is_available() else 'cpu', ckpt='checkpoints/teeth_best.pth', out='templates.json'):
+    root = Path(root)
+    ds = TeethIDDataset(root, split, transform=get_transform(img_size, train=False))
+    loader = DataLoader(ds, batch_size=128, shuffle=False, num_workers=2, pin_memory=True)
+    state = torch.load(ckpt, map_location=device)
+    model = TeethNet(embedding_dim=state['embedding_dim'], pretrained=False).to(device)
+    model.load_state_dict(state['model'])
+    model.eval()
+
+    feats, labels, paths = compute_embeddings(model, loader, device)
+    # average templates per subject
+    templates = {}
+    for sid_idx, sid in ds.idx_to_label.items():
+        idxs = np.where(labels==sid_idx)[0]
+        vecs = feats[idxs]
+        templates[sid] = np.mean(vecs, axis=0).tolist()
+
+    with open(out, 'w') as f:
+        json.dump({'embedding_dim': state['embedding_dim'], 'thr_eer': state.get('thr_eer', 0.0), 'templates': templates}, f)
+    print(f"[ENROLL] Wrote templates for {len(templates)} subjects to {out}")
+
+def verify_image(img_path, templates_json, ckpt='checkpoints/teeth_best.pth', img_size=175, device='cuda' if torch.cuda.is_available() else 'cpu', subject_id=None, threshold=None):
+    # If subject_id is provided -> 1:1 verification against that user's template.
+    # Else -> 1:N identification (returns top-1 match score).
+    state = torch.load(ckpt, map_location=device)
+    model = TeethNet(embedding_dim=state['embedding_dim'], pretrained=False).to(device)
+    model.load_state_dict(state['model'])
+    model.eval()
+
+    with open(templates_json, 'r') as f:
+        bank = json.load(f)
+    templates = bank['templates']
+    default_thr = bank.get('thr_eer', 0.0)
+    thr = threshold if threshold is not None else default_thr
+
+    # preprocess image
+    pil = Image.open(img_path).convert('RGB')
+    x = get_transform(img_size, train=False)(pil).unsqueeze(0)
+    x = x[:,0:1,:,:]  # single-channel
+    x = x.to(device)
+
+    with torch.no_grad():
+        z = model(x)[0].cpu().numpy()
+
+    if subject_id is not None:
+        if subject_id not in templates:
+            print(f"[ERROR] subject_id {subject_id} not found in templates.")
+            return None
+        t = np.array(templates[subject_id])
+        score = np.dot(z, t) / (np.linalg.norm(z)*np.linalg.norm(t) + 1e-9)
+        decision = score >= thr
+        print(f"[VERIFY 1:1] score={score:.4f} thr={thr:.4f} -> {'ACCEPT' if decision else 'REJECT'}")
+        return float(score), bool(decision)
+
+    # 1:N
+    best_sid, best_score = None, -1.0
+    for sid, vec in templates.items():
+        t = np.array(vec)
+        score = np.dot(z, t) / (np.linalg.norm(z)*np.linalg.norm(t) + 1e-9)
+        if score > best_score:
+            best_score = score
+            best_sid = sid
+    decision = best_score >= thr
+    print(f"[IDENT 1:N] best_sid={best_sid} score={best_score:.4f} thr={thr:.4f} -> {'ACCEPT' if decision else 'REJECT'}")
+    return best_sid, float(best_score), bool(decision)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--root', type=str, help='Path to dataset root (folder with Training/Validation/Testing)')
+    ap.add_argument('--train', action='store_true')
+    ap.add_argument('--eval', action='store_true')
+    ap.add_argument('--split', type=str, default='Testing')
+    ap.add_argument('--enroll', action='store_true')
+    ap.add_argument('--verify', action='store_true')
+    ap.add_argument('--templates', type=str, default='templates.json')
+    ap.add_argument('--img', type=str, help='Image to verify')
+    ap.add_argument('--subject_id', type=str, default=None)
+    ap.add_argument('--threshold', type=float, default=None)
+
+    ap.add_argument('--epochs', type=int, default=20)
+    ap.add_argument('--batch_size', type=int, default=64)
+    ap.add_argument('--lr', type=float, default=3e-4)
+    ap.add_argument('--embed', type=int, default=512)
+    ap.add_argument('--img_size', type=int, default=175)
+    args = ap.parse_args()
+
+    if args.train:
+        assert args.root, "--root required"
+        train(args.root, epochs=args.epochs, batch_size=args.batch_size, lr=args.lr, embedding_dim=args.embed, img_size=args.img_size)
+        return
+
+    if args.eval:
+        assert args.root, "--root required"
+        eval_split(args.root, split=args.split, img_size=args.img_size)
+        return
+
+    if args.enroll:
+        assert args.root, "--root required"
+        enroll_templates(args.root, split=args.split, img_size=args.img_size)
+        return
+
+    if args.verify:
+        assert args.img and os.path.exists(args.templates), "--img and --templates required"
+        verify_image(args.img, args.templates, subject_id=args.subject_id, threshold=args.threshold)
+        return
+
+    print("Nothing to do. Use --train / --eval / --enroll / --verify. See header docstring.")

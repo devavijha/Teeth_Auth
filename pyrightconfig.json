@@ -1,0 +1,20 @@
+{
+  "include": [
+    "teeth-auth/training",
+    "teeth-auth/server"
+  ],
+  "exclude": [
+    "**/__pycache__",
+    "**/.venv",
+    "**/node_modules",
+    "teeth_verification_starter.py"
+  ],
+  "venvPath": "teeth-auth",
+  "venv": ".venv",
+  "reportMissingImports": false,
+  "reportMissingTypeStubs": false,
+  "reportUnusedImport": false,
+  "reportUnusedVariable": false,
+  "pythonVersion": "3.9",
+  "pythonPlatform": "Darwin"
+}
